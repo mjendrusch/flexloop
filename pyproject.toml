@@ -16,6 +16,6 @@ readme = "README.md"
 dependencies = [
     "torch>=2.0",
     "numpy",
-    "optax @ git+https://github.com/google-deepmind/optax.git",
+    "optax @ git+https://github.com/google-deepmind/optax.git@v0.2.5",
     "dm-haiku @ git+https://github.com/deepmind/dm-haiku"
 ]
