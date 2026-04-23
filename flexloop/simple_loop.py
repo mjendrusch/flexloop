@@ -325,15 +325,17 @@ def log(**loggers):
         if path is None:
             path = []
         full_name = ".".join(path + [name])
-        if isinstance(item, (float, int)) or item.ndim == 0:
+        if isinstance(item, (float, int)):
             writer.add_scalar(full_name, float(item), step)
         elif isinstance(item, (np.ndarray, jnp.ndarray)):
-            if item.ndim == 1:
+            if item.ndim == 0:
+                writer.add_scalar(full_name, float(item), step)
+            elif item.ndim == 1:
                 item = item.mean()
                 writer.add_scalar(full_name, float(item), step)
-            if item.ndim in (2, 3):
+            elif item.ndim in (2, 3):
                 writer.add_image(full_name, item, step)
-            if item.ndim == 4:
+            elif item.ndim == 4:
                 writer.add_images(full_name, item, step)
         elif isinstance(item, dict):
             if len(item) == 2 and "marked" in item:

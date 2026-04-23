@@ -64,6 +64,7 @@ def direct_collate(batch, level=0):
         item[key] for item in batch
       ], level=level+1)
       for key in batch[0]
+      if all([(key in b) for b in batch])
     }
   else:
     return np.array(batch)
@@ -131,6 +132,7 @@ def np_collate(items):
     return {
         key: np.concatenate([i[key] for i in items], axis=0)
         for key in items[0].keys()
+        if all([(key in b) for b in items])
     }
 
 def _worker_init_function(worker_id):
