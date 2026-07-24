@@ -5,7 +5,7 @@ with open("README.md", "r") as fh:
 
 setuptools.setup(
   name="flexloop",
-  version="0.0.1",
+  version="0.1.2",
   author="Michael Jendrusch",
   author_email="michael.jendrusch@embl.de",
   description="Minimalistic extensible training loop.",

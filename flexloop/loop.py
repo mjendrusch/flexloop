@@ -21,7 +21,7 @@ except:
 NUM_DEVICES = len(jax.devices())
 def pmap_jit(func):
   def inner(params, opt_state, key, data):
-    data = jax.tree_map(lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]), data)
+    data = jax.tree.map(lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]), data)
     key, fixed_key = jax.random.split(key, 2)
     # FIXME
     #data["fixed_key"] = jnp.repeat(fixed_key[None], NUM_DEVICES, axis=0)
@@ -35,7 +35,7 @@ def pmap_jit(func):
 
 def valid_pmap_jit(func):
   def inner(params, key, data):
-    data = jax.tree_map(lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]), data)
+    data = jax.tree.map(lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]), data)
     key, fixed_key = jax.random.split(key, 2)
     # FIXME
     #data["fixed_key"] = jnp.repeat(fixed_key[None], NUM_DEVICES, axis=0)
@@ -167,12 +167,12 @@ def batch_to_pmap(batch):
   targets = jax.device_count()
   def _reshape(data):
     return data.reshape(targets, -1, *data.shape[1:])
-  return jax.tree_map(_reshape, batch)
+  return jax.tree.map(_reshape, batch)
 
 def batch_from_pmap(batch):
   def _reshape(data):
     return data.reshape(-1, *data.shape[2:])
-  return jax.tree_map(_reshape, batch)
+  return jax.tree.map(_reshape, batch)
 
 def pmean_scalars(x):
   if isinstance(x, jnp.ndarray) and \
@@ -184,9 +184,9 @@ def make_stepgrad_multigpu(stepgrad):
   def inner(*args):
     (loss, aux), grad = stepgrad(*args)
     # average all loss-like scalars over the whole superbatch
-    aux = jax.tree_map(pmean_scalars, aux)
+    aux = jax.tree.map(pmean_scalars, aux)
     loss = jax.lax.pmean(loss.mean().astype(jnp.float32), axis_name="batch_ax")
-    grad = jax.tree_map(lambda x: jax.lax.pmean(x.astype(jnp.float32), axis_name="batch_ax"), grad)
+    grad = jax.tree.map(lambda x: jax.lax.pmean(x.astype(jnp.float32), axis_name="batch_ax"), grad)
     return (loss, aux), grad
   return inner
 
@@ -194,7 +194,7 @@ def make_valid_multigpu(valid):
   def inner(*args):
     loss, aux = valid(*args)
     loss = jax.lax.pmean(loss.mean().astype(jnp.float32), axis_name="batch_ax")
-    aux = jax.tree_map(pmean_scalars, aux)
+    aux = jax.tree.map(pmean_scalars, aux)
     return loss, aux
   return inner
 
@@ -206,7 +206,7 @@ def cast_float(data, dtype=jnp.bfloat16):
             data = data.astype(dtype)
           return data
         return data
-    return jax.tree_map(_cast_aux, data)
+    return jax.tree.map(_cast_aux, data)
 
 def cast_gradients(dtype):
   def init_fn(_):
@@ -227,12 +227,12 @@ def single_update_stepgrad(step, per_item_transform: optax.GradientTransformatio
         grad, _ = per_item_transform.update(grad, transform_state)
         return (loss, aux), grad
     update = jax.vmap(accumulate_fun, 0, 0)(
-      jax.tree_map(lambda x: x[:, None], item))
-    (loss, aux) = jax.tree_map(
+      jax.tree.map(lambda x: x[:, None], item))
+    (loss, aux) = jax.tree.map(
       lambda x: x.reshape(-1, *x.shape[2:]),
       update[0]
     )
-    grad = jax.tree_map(lambda x: x.mean(axis=0), update[1])
+    grad = jax.tree.map(lambda x: x.mean(axis=0), update[1])
     return (loss.mean(axis=0), aux), grad
   return inner
 
@@ -245,12 +245,12 @@ def alpa_stepgrad(step, per_item_transform: optax.GradientTransformation):
         grad, _ = per_item_transform.update(grad, transform_state)
         return (loss, aux), grad
     update = jax.vmap(accumulate_fun, 0, 0)(
-      jax.tree_map(lambda x: x[:, None], item))
-    (loss, aux) = jax.tree_map(
+      jax.tree.map(lambda x: x[:, None], item))
+    (loss, aux) = jax.tree.map(
       lambda x: x.reshape(-1, *x.shape[2:]),
       update[0]
     )
-    grad = jax.tree_map(lambda x: x.mean(axis=0), update[1])
+    grad = jax.tree.map(lambda x: x.mean(axis=0), update[1])
     return (loss.mean(axis=0), aux), grad
   return inner
 
@@ -312,19 +312,19 @@ def accumulate_stepgrad(stepgrad, count=8, with_state=False):
     def body(carry, xs):
       item, key = xs
       (loss, aux), grad = stepgrad(*args[:-2], key, item)
-      carry = jax.tree_map(lambda x, y: x + y, carry, grad)
+      carry = jax.tree.map(lambda x, y: x + y, carry, grad)
       return carry, (loss, aux)
-    init = jax.tree_map(lambda x: jnp.zeros_like(x), params)
-    data = jax.tree_map(lambda x: x.reshape(count, -1, *x.shape[1:]), data)
+    init = jax.tree.map(lambda x: jnp.zeros_like(x), params)
+    data = jax.tree.map(lambda x: x.reshape(count, -1, *x.shape[1:]), data)
     grad, (loss, aux) = jax.lax.scan(body, init, (data, jax.random.split(key, count)))
-    grad = jax.tree_map(lambda x: x / count, grad)
+    grad = jax.tree.map(lambda x: x / count, grad)
     if with_state:
       state, aux = aux
       def slice_state(x):
         return x[0]
-      state = jax.tree_map(slice_state, state)
+      state = jax.tree.map(slice_state, state)
     loss = loss.mean()
-    aux = jax.tree_map(lambda x: x.reshape(-1, *x.shape[2:]), aux)
+    aux = jax.tree.map(lambda x: x.reshape(-1, *x.shape[2:]), aux)
     if with_state:
       aux = (state, aux)
     return (loss, aux), grad

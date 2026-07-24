@@ -55,10 +55,10 @@ def rebatch_call_bysize(module, data_size=1024):
     return inner
 
 def rebatch_data(data, count):
-    return jax.tree_map(lambda x: x.reshape(count, -1, *x.shape[1:]), data)
+    return jax.tree.map(lambda x: x.reshape(count, -1, *x.shape[1:]), data)
 
 def rebatch_data_bysize(data, data_size):
-    return jax.tree_map(lambda x: x.reshape(-1, data_size, *x.shape[1:]), data)
+    return jax.tree.map(lambda x: x.reshape(-1, data_size, *x.shape[1:]), data)
 
 def debatch_output(loss, out):
     def debatch_inner(x):
@@ -67,9 +67,9 @@ def debatch_output(loss, out):
         if x.ndim > 1:
             return x[0]
     loss = loss.mean()
-    out = jax.tree_map(debatch_inner, out)
+    out = jax.tree.map(debatch_inner, out)
     if "losses" in out:
-        out["losses"] = jax.tree_map(lambda x: x.mean(), out["losses"])
+        out["losses"] = jax.tree.map(lambda x: x.mean(), out["losses"])
     return loss, out
 
 def checkpoint(path, name, item, step_id):
@@ -182,13 +182,13 @@ def stepgrad_accumulate(stepgrad, batch=8):
         def body(carry, xs):
             item, item_key = xs
             (loss, aux), grad = stepgrad(params, item_key, item)
-            carry = jax.tree_map(lambda x, y: x + (y - x) / batch, carry, grad)
+            carry = jax.tree.map(lambda x, y: x + (y - x) / batch, carry, grad)
             return carry, (loss, aux)
-        init = jax.tree_map(lambda x: jnp.zeros_like(x), params)
+        init = jax.tree.map(lambda x: jnp.zeros_like(x), params)
         data = rebatch_data(data, batch)
         grad, (loss, aux) = jax.lax.scan(body, init, (data, jax.random.split(key, batch)), unroll=True)
         loss = loss.mean()
-        out_aux = jax.tree_map(lambda x: _reduce(x), aux)
+        out_aux = jax.tree.map(lambda x: _reduce(x), aux)
         out_aux["total"] = loss
         return (loss, out_aux), grad
     return inner
@@ -204,12 +204,12 @@ def stepgrad_end_mean(stepgrad, batch=8):
             item, item_key = xs
             (loss, aux), grad = stepgrad(params, item_key, item)
             return grad, (loss, aux, grad)
-        init = jax.tree_map(lambda x: jnp.zeros_like(x), params)
+        init = jax.tree.map(lambda x: jnp.zeros_like(x), params)
         data = rebatch_data(data, batch)
         _, (loss, aux, grad) = jax.lax.scan(body, init, (data, jax.random.split(key, batch)))
-        grad = jax.tree_map(lambda x: x.mean(axis=0), grad)
+        grad = jax.tree.map(lambda x: x.mean(axis=0), grad)
         loss = loss.mean()
-        out_aux = jax.tree_map(lambda x: _reduce(x), aux)
+        out_aux = jax.tree.map(lambda x: _reduce(x), aux)
         out_aux["total"] = loss
         return (loss, out_aux), grad
     return inner
@@ -225,9 +225,9 @@ def stepgrad_map(stepgrad, batch=8):
         (loss, aux), grad = jax.lax.map(
             lambda x: stepgrad(params, *x),
             (jax.random.split(key, batch), data))
-        grad = jax.tree_map(lambda x: x.mean(axis=0), grad)
+        grad = jax.tree.map(lambda x: x.mean(axis=0), grad)
         loss = loss.mean(axis=0)
-        aux = jax.tree_map(_unbatch, aux)
+        aux = jax.tree.map(_unbatch, aux)
         return (loss, aux), grad
     return inner
 
@@ -241,9 +241,9 @@ def stepgrad_vmap(stepgrad, batch=8):
         data = rebatch_data(data, batch)
         batchgrad = jax.vmap(stepgrad, in_axes=(None, 0, 0), out_axes=(0, 0))
         (loss, aux), grad = batchgrad(params, jax.random.split(key, batch), data)
-        grad = jax.tree_map(lambda x: x.mean(axis=0), grad)
+        grad = jax.tree.map(lambda x: x.mean(axis=0), grad)
         loss = loss.mean(axis=0)
-        aux = jax.tree_map(_unbatch, aux)
+        aux = jax.tree.map(_unbatch, aux)
         return (loss, aux), grad
     return inner
 
@@ -271,7 +271,7 @@ def stepgrad_pmap(stepgrad):
 NUM_DEVICES = len(jax.devices())
 def pmap_jit(func):
   def inner(params, opt_state, key, data):
-    data = jax.tree_map(
+    data = jax.tree.map(
         lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]),
         data)
     key = jax.random.split(key, NUM_DEVICES)
@@ -309,7 +309,7 @@ def shard_jit(func):
 
 def valid_pmap_jit(func):
   def inner(params, key, data):
-    data = jax.tree_map(
+    data = jax.tree.map(
         lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]),
         data)
     key = jax.random.split(key, NUM_DEVICES)

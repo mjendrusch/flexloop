@@ -24,18 +24,18 @@ def pgpe_grad(func, has_aux=False, samples=10):
             return jax.random.normal(hk.next_rng_key(), [samples] + list(x.shape), x.dtype)
         mus = params["mu"]
         sigmas = params["sigma"]
-        directions = jax.tree_map(get_noise, mus)
+        directions = jax.tree.map(get_noise, mus)
         r_plus, aux = jax.vmap(grad_func, in_axes=(0, None, None))(
-            jax.tree_map(lambda x, y: x + y, mus, directions, sigmas))
+            jax.tree.map(lambda x, y: x + y, mus, directions, sigmas))
         r_minus, _ = jax.vmap(grad_func, in_axes=(0, None, None))(
-            jax.tree_map(lambda x, y: x - y, mus, directions,  sigmas))
+            jax.tree.map(lambda x, y: x - y, mus, directions,  sigmas))
         baseline = ((r_plus + r_minus) / 2).mean()
-        aux = jax.tree_map(lambda x: x[0], aux)
-        s = jax.tree_map(lambda x, y: (x ** 2 - y ** 2) / y, directions, sigmas)
+        aux = jax.tree.map(lambda x: x[0], aux)
+        s = jax.tree.map(lambda x, y: (x ** 2 - y ** 2) / y, directions, sigmas)
         mu_weight = r_plus - r_minus
         sigma_weight = ((r_plus + r_minus) / 2 - baseline)
-        mu_grad = jax.tree_map(lambda x: jnp.einsum("s,s...->...", mu_weight, x), directions) / samples
-        sigma_grad = jax.tree_map(lambda x: jnp.einsum("s,s...->...", sigma_weight, x), s) / samples
+        mu_grad = jax.tree.map(lambda x: jnp.einsum("s,s...->...", mu_weight, x), directions) / samples
+        sigma_grad = jax.tree.map(lambda x: jnp.einsum("s,s...->...", sigma_weight, x), s) / samples
         grad = {
             "mu": mu_grad,
             "sigma": sigma_grad 
@@ -53,21 +53,21 @@ def pgpe_grad(func, has_aux=False, samples=10):
 #             return jax.tree_util.tree_reduce(lambda a, x: a + (x ** 2).sum(), x)
 #         mus = params["mu"]
 #         sigmas = params["sigma"]
-#         directions = jax.tree_map(get_noise, mus)
+#         directions = jax.tree.map(get_noise, mus)
 #         denominator = jnp.sqrt(tree_norm(directions) + 1e-6)
-#         directions = jax.tree_map(lambda x: x / denominator, directions)
+#         directions = jax.tree.map(lambda x: x / denominator, directions)
 #         quadval, aux = quadrature(grad_func, mus, sigmas, directions)
 #         r_plus, aux = jax.vmap(grad_func, in_axes=(0, None, None))(
-#             jax.tree_map(lambda x, y: x + y, mus, directions, sigmas))
+#             jax.tree.map(lambda x, y: x + y, mus, directions, sigmas))
 #         r_minus, _ = jax.vmap(grad_func, in_axes=(0, None, None))(
-#             jax.tree_map(lambda x, y: x - y, mus, directions,  sigmas))
+#             jax.tree.map(lambda x, y: x - y, mus, directions,  sigmas))
 #         baseline = ((r_plus + r_minus) / 2).mean()
-#         aux = jax.tree_map(lambda x: x[0], aux)
-#         s = jax.tree_map(lambda x, y: (x ** 2 - y ** 2) / y, directions, sigmas)
+#         aux = jax.tree.map(lambda x: x[0], aux)
+#         s = jax.tree.map(lambda x, y: (x ** 2 - y ** 2) / y, directions, sigmas)
 #         mu_weight = r_plus - r_minus
 #         sigma_weight = ((r_plus + r_minus) / 2 - baseline)
-#         mu_grad = jax.tree_map(lambda x: jnp.einsum("s,s...->...", mu_weight, x), directions) / samples
-#         sigma_grad = jax.tree_map(lambda x: jnp.einsum("s,s...->...", sigma_weight, x), s) / samples
+#         mu_grad = jax.tree.map(lambda x: jnp.einsum("s,s...->...", mu_weight, x), directions) / samples
+#         sigma_grad = jax.tree.map(lambda x: jnp.einsum("s,s...->...", sigma_weight, x), s) / samples
 #         grad = {
 #             "mu": mu_grad,
 #             "sigma": sigma_grad 
