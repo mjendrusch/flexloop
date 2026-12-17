@@ -94,14 +94,14 @@ class Log:
   def log(self, name, item, step):
     if isinstance(item, float) or item.ndim == 0:
       self.writer.add_scalar(name, float(item), step)
-    if isinstance(item, (np.ndarray, jnp.ndarray, jnp.DeviceArray)):
+    if isinstance(item, (np.ndarray, jnp.ndarray)):
       if item.ndim == 1:
         item = item.mean()
         self.writer.add_scalar(name, float(item), step)
       if item.ndim in (2, 3):
-        self.writer.add_image(name, item, step)
+        self.writer.add_image(name, np.asarray(item), step)
       if item.ndim == 4:
-        self.writer.add_images(name, item, step)
+        self.writer.add_images(name, np.asarray(item), step)
 
   def loggables(self, name, aux, step, path=None):
     path = path or []
@@ -202,7 +202,7 @@ def cast_float(data, dtype=jnp.bfloat16):
     def _cast_aux(data):
         if isinstance(data, jnp.ndarray) and \
            jnp.issubdtype(data.dtype, jnp.floating):
-          if data.dtype is not dtype:
+          if data.dtype != dtype:
             data = data.astype(dtype)
           return data
         return data

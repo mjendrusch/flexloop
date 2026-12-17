@@ -1,15 +1,11 @@
 import time
 import pickle
-import jax.experimental
-import jax.experimental.shard_map
 import numpy as np
-from functools import partial
-
 import jax
 import jax.numpy as jnp
 
 from jax.experimental import mesh_utils
-from jax.sharding import PositionalSharding, Mesh, PartitionSpec as PSpec
+from jax.sharding import NamedSharding, Mesh, PartitionSpec as PSpec
 
 import haiku as hk
 import optax
@@ -33,7 +29,7 @@ def rebatch_call(module, rebatch=1, split_rng=True):
             loss, out = batched_module(rebatched)
             loss, out = debatch_output(loss, out)
             # FIXME: this is a band-aid fix for state issues
-            if module.config.state and ("_state_update" in out):
+            if hasattr(module, "config") and getattr(module.config, "state", False) and ("_state_update" in out):
                 for key, value in out["_state_update"].items():
                     hk.set_state(key, value)
         else:
@@ -182,7 +178,7 @@ def stepgrad_accumulate(stepgrad, batch=8):
         def body(carry, xs):
             item, item_key = xs
             (loss, aux), grad = stepgrad(params, item_key, item)
-            carry = jax.tree.map(lambda x, y: x + (y - x) / batch, carry, grad)
+            carry = jax.tree.map(lambda x, y: x + y / batch, carry, grad)
             return carry, (loss, aux)
         init = jax.tree.map(lambda x: jnp.zeros_like(x), params)
         data = rebatch_data(data, batch)
@@ -258,7 +254,6 @@ def stepgrad_pmap(stepgrad):
     new_aux = {}
     for name, item in aux.items():
         if isinstance(item, jnp.ndarray) and item.ndim == 0:
-            print("DO PMEAN")
             item = jax.lax.pmean(item.mean().astype(jnp.float32), axis_name="batch_ax")
         new_aux[name] = item
     aux = new_aux
@@ -286,7 +281,7 @@ def pmap_jit(func):
 def shardmap_jit(func):
     mesh = Mesh(mesh_utils.create_device_mesh((NUM_DEVICES,)), ("batch_axis",))
     def inner(params, opt_state, key, data):
-        return jax.experimental.shard_map.shard_map(
+        return jax.shard_map(
             func, mesh=mesh,
             in_specs=(None, None, None, PSpec("batch_axis")),
             out_specs=None)(
@@ -294,16 +289,16 @@ def shardmap_jit(func):
     return jax.jit(inner)
 
 def shard_jit(func):
-    def shard_in(data, sharding):
+    mesh = Mesh(mesh_utils.create_device_mesh((NUM_DEVICES,)), ("batch_ax",))
+    def shard_in(data):
         return {
             key: jax.lax.with_sharding_constraint(
                 value,
-                sharding.reshape(*[NUM_DEVICES] + [1] * (value.ndim - 1)))
+                NamedSharding(mesh, PSpec("batch_ax") if value.ndim > 0 else PSpec()))
             for key, value in data.items()
         }
-    sharding = PositionalSharding(mesh_utils.create_device_mesh((NUM_DEVICES,)))
     def inner(params, opt_state, key, data):
-        data = shard_in(data, sharding)
+        data = shard_in(data)
         return func(params, opt_state, key, data)
     return jax.jit(inner, out_shardings=None)
 
@@ -334,9 +329,9 @@ def log(**loggers):
                 item = item.mean()
                 writer.add_scalar(full_name, float(item), step)
             elif item.ndim in (2, 3):
-                writer.add_image(full_name, item, step)
+                writer.add_image(full_name, np.asarray(item), step)
             elif item.ndim == 4:
-                writer.add_images(full_name, item, step)
+                writer.add_images(full_name, np.asarray(item), step)
         elif isinstance(item, dict):
             if len(item) == 2 and "marked" in item:
                 del item["marked"]
@@ -358,15 +353,17 @@ def training(path, train_inner, valid_inner=None,
             loop_state = loop_state._replace(step_id=idx, key=subkey)
             loop_state, loggables, checkpointables = train_inner(loop_state)
             loop_state = loop_state._replace(key=key)
-            for name, loggable in loggables.items():
-                logger(writer, name, loggable, idx, path=[])
+            if logger is not None:
+                for name, loggable in loggables.items():
+                    logger(writer, name, loggable, idx, path=[])
             if idx % checkpoint_interval == 0:
                 for name, item in checkpointables.items():
                     checkpoint(path, name, item, idx)
             last_time = save_loop_state(path, loop_state, last_time, save_interval=save_interval)
             if valid_inner is not None and idx % valid_interval == 0:
                 loggables = valid_inner(loop_state)
-                for name, loggable in loggables.items():
-                    logger(writer, name, loggable, idx, path=["valid"])
+                if logger is not None:
+                    for name, loggable in loggables.items():
+                        logger(writer, name, loggable, idx, path=["valid"])
             print(f"Step {idx} full iteration: {time.time() - start_time:.3f} s")
     return inner

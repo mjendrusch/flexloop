@@ -108,10 +108,13 @@ class BatchStream:
                 self.iter = iter(self.dataloader)
 
     def setup_dataloader(self):
+        use_workers = self.num_workers > 0
         dl = DataLoader(
             self.dataset, batch_size=self.accumulate, shuffle=False,
-            prefetch_factor=self.prefetch_factor, persistent_workers=True,
-            drop_last=False, num_workers=self.num_workers, timeout=self.timeout,
+            prefetch_factor=self.prefetch_factor if use_workers else None,
+            persistent_workers=use_workers,
+            drop_last=False, num_workers=self.num_workers,
+            timeout=self.timeout if use_workers else 0,
             collate_fn=np_collate, worker_init_fn=_worker_init_function)
         return dl, iter(dl)
 
