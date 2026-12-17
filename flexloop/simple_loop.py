@@ -17,6 +17,51 @@ jax.config.update('jax_threefry_partitionable', True)
 
 State = namedtuple("State", ["key", "step_id", "params", "opt_state", "aux_state"])
 
+
+def _get_shard_map():
+    if hasattr(jax, "shard_map"):
+        return jax.shard_map
+    from jax.experimental.shard_map import shard_map
+    return shard_map
+
+
+def _broadcast_device0_leaf(x, axis_name="batch_ax"):
+    if not isinstance(x, jax.Array):
+        return x
+    if x.dtype == jnp.bool_:
+        return jax.lax.psum(
+            jnp.where(jax.lax.axis_index(axis_name) == 0, x.astype(jnp.int32), 0),
+            axis_name=axis_name,
+        ).astype(jnp.bool_)
+    if jnp.issubdtype(x.dtype, jnp.number):
+        return jax.lax.psum(
+            jnp.where(jax.lax.axis_index(axis_name) == 0, x, jnp.zeros_like(x)),
+            axis_name=axis_name,
+        )
+    return x
+
+
+def _to_varying(tree, axis_name="batch_ax"):
+    if hasattr(jax.lax, "pcast"):
+        return jax.tree.map(
+            lambda x: jax.lax.pcast(x, axis_name, to="varying") if isinstance(x, jax.Array) else x,
+            tree,
+        )
+    return jax.tree.map(
+        lambda x: jax.lax.pvary(x, axis_name) if isinstance(x, jax.Array) else x,
+        tree,
+    )
+
+
+def _sync_aux_tree(aux, axis_name="batch_ax"):
+    def _sync(x):
+        if isinstance(x, jax.Array):
+            if x.ndim == 0 and jnp.issubdtype(x.dtype, jnp.floating):
+                return jax.lax.pmean(x.astype(jnp.float32), axis_name=axis_name)
+            return _broadcast_device0_leaf(x, axis_name=axis_name)
+        return x
+    return jax.tree.map(_sync, aux)
+
 def rebatch_call(module, rebatch=1, split_rng=True):
     def inner(data):
         if rebatch > 1:
@@ -96,25 +141,22 @@ def load_loop_state(path):
         print("Could not find save file, starting from random initialization...")
         return None
 
-def state_sync(state):
-    # TODO: synchronize state across devices
-    return state
+def state_sync(state, axis_name="batch_ax"):
+    return jax.tree.map(lambda x: _broadcast_device0_leaf(x, axis_name=axis_name), state)
 
-def update_step(step, optimizer, accumulate=1, multigpu=True, with_state=False, nanhunt=False):
+def update_step(step, optimizer, accumulate=1, multigpu=True, with_state=False, nanhunt=False, state_sync=state_sync):
     if nanhunt:
         multigpu = False
     stepgrad = make_stepgrad(step, with_state=with_state)
     if accumulate > 1:
-        # FIXME: accumulate
-        stepgrad = stepgrad_accumulate(stepgrad, batch=accumulate)
-    # FIXME: does sharded jit work?
+        stepgrad = stepgrad_accumulate(stepgrad, batch=accumulate, with_state=with_state, multigpu=multigpu)
     if multigpu:
         stepgrad = stepgrad_pmap(stepgrad)
     def inner(params, opt_state, key, item):
         if with_state:
             params, state = params
             (loss, (aux, state)), grad = stepgrad(params, state, key, item)
-            if multigpu:
+            if multigpu and state_sync is not None:
                 state = state_sync(state)
         else:
             (loss, aux), grad = stepgrad(params, key, item)
@@ -125,12 +167,10 @@ def update_step(step, optimizer, accumulate=1, multigpu=True, with_state=False, 
             params = (params, state)
         return loss, aux, params, opt_state
     if multigpu:
-        result = pmap_jit(inner)
+        return _sharded_update_jit(inner)
     elif nanhunt:
-        result = inner
-    else:
-        result = jax.jit(inner)
-    return result
+        return inner
+    return jax.jit(inner)
 
 def valid_step(step, multigpu=True, nanhunt=False, with_state=False):
     if nanhunt:
@@ -141,18 +181,11 @@ def valid_step(step, multigpu=True, nanhunt=False, with_state=False):
         else:
             loss, out = step(params, key, item)
         out["total"] = loss
-        # take the mean over all the GPUs
         if multigpu:
-            loss = jax.lax.pmean(loss, axis_name="batch_ax")
-            new_aux = {}
-            for name, item in out.items():
-                if isinstance(item, jnp.ndarray) and item.ndim == 0:
-                    item = jax.lax.pmean(item.mean().astype(jnp.float32), axis_name="batch_ax")
-                new_aux[name] = item
-            out = new_aux
+            out = _sync_aux_tree(out, axis_name="batch_ax")
         return out
     if multigpu:
-        return valid_pmap_jit(inner)
+        return _sharded_valid_jit(inner)
     elif nanhunt:
         return inner
     return jax.jit(inner)
@@ -168,12 +201,30 @@ def _repack_state(step):
         return loss, (out, state)
     return inner
 
-def stepgrad_accumulate(stepgrad, batch=8):
+def stepgrad_accumulate(stepgrad, batch=8, with_state=False, multigpu=False):
     def _reduce(x):
-        if x.ndim == 1:
+        if x.ndim == 1 and jnp.issubdtype(x.dtype, jnp.floating):
             return x.mean()
         return x[0]
     def inner(*args):
+        if with_state:
+            params, state, key, data = args
+            if multigpu:
+                state = _to_varying(state, axis_name="batch_ax")
+            def body(carry, xs):
+                grad_accum, cur_state = carry
+                item, item_key = xs
+                (loss, (aux, next_state)), grad = stepgrad(params, cur_state, item_key, item)
+                grad_accum = jax.tree.map(lambda x, y: x + y / batch, grad_accum, grad)
+                return (grad_accum, next_state), (loss, aux)
+            init_grad = jax.tree.map(lambda x: jnp.zeros_like(x), params)
+            data = rebatch_data(data, batch)
+            (grad, state), (loss, aux) = jax.lax.scan(
+                body, (init_grad, state), (data, jax.random.split(key, batch)), unroll=True)
+            loss = loss.mean()
+            out_aux = jax.tree.map(_reduce, aux)
+            out_aux["total"] = loss
+            return (loss, (out_aux, state)), grad
         params, key, data = args
         def body(carry, xs):
             item, item_key = xs
@@ -184,7 +235,7 @@ def stepgrad_accumulate(stepgrad, batch=8):
         data = rebatch_data(data, batch)
         grad, (loss, aux) = jax.lax.scan(body, init, (data, jax.random.split(key, batch)), unroll=True)
         loss = loss.mean()
-        out_aux = jax.tree.map(lambda x: _reduce(x), aux)
+        out_aux = jax.tree.map(_reduce, aux)
         out_aux["total"] = loss
         return (loss, out_aux), grad
     return inner
@@ -244,76 +295,62 @@ def stepgrad_vmap(stepgrad, batch=8):
     return inner
 
 def stepgrad_pmap(stepgrad):
-  def inner(*args):
-    (loss, aux), grad = stepgrad(*args)
-    with_state = False
-    if isinstance(aux, tuple):
-        aux, state = aux
-        with_state = True
-    loss = jax.lax.pmean(loss.mean().astype(jnp.float32), axis_name="batch_ax")
-    new_aux = {}
-    for name, item in aux.items():
-        if isinstance(item, jnp.ndarray) and item.ndim == 0:
-            item = jax.lax.pmean(item.mean().astype(jnp.float32), axis_name="batch_ax")
-        new_aux[name] = item
-    aux = new_aux
-    grad = jax.lax.pmean(grad, axis_name="batch_ax")
-    if with_state:
-        aux = (aux, state)
-    return (loss, aux), grad
-  return inner
+    def inner(*args):
+        (loss, aux), grad = stepgrad(*args)
+        with_state = False
+        if isinstance(aux, tuple):
+            aux, state = aux
+            with_state = True
+        loss = jax.lax.pmean(loss.mean().astype(jnp.float32), axis_name="batch_ax")
+        aux = _sync_aux_tree(aux, axis_name="batch_ax")
+        axis_size = jax.lax.axis_size("batch_ax")
+        grad = jax.tree.map(lambda g: g / axis_size, grad)
+        if with_state:
+            aux = (aux, state)
+        return (loss, aux), grad
+    return inner
 
-NUM_DEVICES = len(jax.devices())
-def pmap_jit(func):
-  def inner(params, opt_state, key, data):
-    data = jax.tree.map(
-        lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]),
-        data)
-    key = jax.random.split(key, NUM_DEVICES)
-    return jax.pmap(
-      func, axis_name="batch_ax",
-      in_axes=(None, None, 0, 0),
-      out_axes=None,
-      donate_argnums=())(
-          params, opt_state, key, data)
-  return inner
+def _make_batch_mesh():
+    num_devices = jax.device_count()
+    mesh = Mesh(mesh_utils.create_device_mesh((num_devices,)), ("batch_ax",))
+    return num_devices, mesh, NamedSharding(mesh, PSpec())
 
-def shardmap_jit(func):
-    mesh = Mesh(mesh_utils.create_device_mesh((NUM_DEVICES,)), ("batch_axis",))
+def _sharded_update_jit(func):
+    num_devices, mesh, replicated = _make_batch_mesh()
+    shard_map = _get_shard_map()
+    def sharded_body(params, opt_state, key, data):
+        return func(params, opt_state, key[0], data)
+    sharded = shard_map(
+        sharded_body,
+        mesh=mesh,
+        in_specs=(PSpec(), PSpec(), PSpec("batch_ax"), PSpec("batch_ax")),
+        out_specs=PSpec(),
+    )
+    jitted = jax.jit(sharded)
     def inner(params, opt_state, key, data):
-        return jax.shard_map(
-            func, mesh=mesh,
-            in_specs=(None, None, None, PSpec("batch_axis")),
-            out_specs=None)(
-                params, opt_state, key, data)
-    return jax.jit(inner)
+        params = jax.device_put(params, replicated)
+        opt_state = jax.device_put(opt_state, replicated)
+        keys = jax.random.split(key, num_devices)
+        return jitted(params, opt_state, keys, data)
+    return inner
 
-def shard_jit(func):
-    mesh = Mesh(mesh_utils.create_device_mesh((NUM_DEVICES,)), ("batch_ax",))
-    def shard_in(data):
-        return {
-            key: jax.lax.with_sharding_constraint(
-                value,
-                NamedSharding(mesh, PSpec("batch_ax") if value.ndim > 0 else PSpec()))
-            for key, value in data.items()
-        }
-    def inner(params, opt_state, key, data):
-        data = shard_in(data)
-        return func(params, opt_state, key, data)
-    return jax.jit(inner, out_shardings=None)
-
-def valid_pmap_jit(func):
-  def inner(params, key, data):
-    data = jax.tree.map(
-        lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]),
-        data)
-    key = jax.random.split(key, NUM_DEVICES)
-    return jax.pmap(
-      func, axis_name="batch_ax",
-      in_axes=(None, 0, 0),
-      out_axes=None,
-      donate_argnums=())(params, key, data)
-  return inner
+def _sharded_valid_jit(func):
+    num_devices, mesh, replicated = _make_batch_mesh()
+    shard_map = _get_shard_map()
+    def sharded_body(params, key, data):
+        return func(params, key[0], data)
+    sharded = shard_map(
+        sharded_body,
+        mesh=mesh,
+        in_specs=(PSpec(), PSpec("batch_ax"), PSpec("batch_ax")),
+        out_specs=PSpec(),
+    )
+    jitted = jax.jit(sharded)
+    def inner(params, key, data):
+        params = jax.device_put(params, replicated)
+        keys = jax.random.split(key, num_devices)
+        return jitted(params, keys, data)
+    return inner
 
 def log(**loggers):
     def inner(writer, name, item, step, path=None):
@@ -328,16 +365,20 @@ def log(**loggers):
             elif item.ndim == 1:
                 item = item.mean()
                 writer.add_scalar(full_name, float(item), step)
-            elif item.ndim in (2, 3):
+            elif item.ndim == 2:
+                writer.add_image(full_name, np.asarray(item), step, dataformats="HW")
+            elif item.ndim == 3:
                 writer.add_image(full_name, np.asarray(item), step)
             elif item.ndim == 4:
                 writer.add_images(full_name, np.asarray(item), step)
         elif isinstance(item, dict):
             if len(item) == 2 and "marked" in item:
-                del item["marked"]
-            kind, value = item.popitem()
-            if kind in loggers:
-                loggers[kind](writer, full_name, value, step)
+                kind, value = next((k, v) for k, v in item.items() if k != "marked")
+                if kind in loggers:
+                    loggers[kind](writer, full_name, value, step)
+            else:
+                for subname, subitem in item.items():
+                    inner(writer, subname, subitem, step, path=path + [name])
     return inner
 
 def training(path, train_inner, valid_inner=None,

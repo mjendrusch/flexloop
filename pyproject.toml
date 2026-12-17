@@ -14,7 +14,9 @@ description = "Minimalistic extensible training loop."
 readme = "README.md"
 
 dependencies = [
+    "jax>=0.7.0",
     "torch>=2.0",
+    "tensorboard",
     "numpy",
     "optax>=0.2.5",
     "dm-haiku>=0.0.16"

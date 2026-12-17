@@ -90,12 +90,13 @@ class BatchDistribution(DataDistribution):
 
 class BatchStream:
     def __init__(self, dataset, num_workers=0, timeout=120,
-                 accumulate=1, prefetch_factor=2):
+                 accumulate=1, prefetch_factor=2, multiprocessing_context=None):
         self.dataset = dataset
         self.num_workers = num_workers
         self.timeout = timeout
         self.accumulate = accumulate
         self.prefetch_factor = prefetch_factor
+        self.multiprocessing_context = multiprocessing_context
         self.dataloader, self.iter = self.setup_dataloader()
 
     def __iter__(self):
@@ -115,6 +116,7 @@ class BatchStream:
             persistent_workers=use_workers,
             drop_last=False, num_workers=self.num_workers,
             timeout=self.timeout if use_workers else 0,
+            multiprocessing_context=self.multiprocessing_context if use_workers else None,
             collate_fn=np_collate, worker_init_fn=_worker_init_function)
         return dl, iter(dl)
 

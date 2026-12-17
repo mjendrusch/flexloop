@@ -11,8 +11,8 @@ def transform_sigma(function, sigma=1e-2):
         mus = transformed.init(key, *args, **kwargs)
         sigmas = get_sigma(mus, sigma=sigma)
         return {
-            "mus": mus,
-            "sigmas": sigmas
+            "mu": mus,
+            "sigma": sigmas
         }
     return hk.Transformed(init, apply)
 
@@ -26,9 +26,9 @@ def pgpe_grad(func, has_aux=False, samples=10):
         sigmas = params["sigma"]
         directions = jax.tree.map(get_noise, mus)
         r_plus, aux = jax.vmap(grad_func, in_axes=(0, None, None))(
-            jax.tree.map(lambda x, y: x + y, mus, directions, sigmas))
+            jax.tree.map(lambda m, d, s: m + d * s, mus, directions, sigmas))
         r_minus, _ = jax.vmap(grad_func, in_axes=(0, None, None))(
-            jax.tree.map(lambda x, y: x - y, mus, directions,  sigmas))
+            jax.tree.map(lambda m, d, s: m - d * s, mus, directions, sigmas))
         baseline = ((r_plus + r_minus) / 2).mean()
         aux = jax.tree.map(lambda x: x[0], aux)
         s = jax.tree.map(lambda x, y: (x ** 2 - y ** 2) / y, directions, sigmas)

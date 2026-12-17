@@ -18,14 +18,12 @@ try:
 except:
   _HAS_ALPA = False
 
-NUM_DEVICES = len(jax.devices())
 def pmap_jit(func):
   def inner(params, opt_state, key, data):
-    data = jax.tree.map(lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]), data)
+    num_devices = jax.device_count()
+    data = jax.tree.map(lambda x: x.reshape(num_devices, -1, *x.shape[1:]), data)
     key, fixed_key = jax.random.split(key, 2)
-    # FIXME
-    #data["fixed_key"] = jnp.repeat(fixed_key[None], NUM_DEVICES, axis=0)
-    key = jax.random.split(key, NUM_DEVICES)
+    key = jax.random.split(key, num_devices)
     return jax.pmap(
       func, axis_name="batch_ax",
       in_axes=(None, None, 0, 0),
@@ -35,11 +33,10 @@ def pmap_jit(func):
 
 def valid_pmap_jit(func):
   def inner(params, key, data):
-    data = jax.tree.map(lambda x: x.reshape(NUM_DEVICES, -1, *x.shape[1:]), data)
+    num_devices = jax.device_count()
+    data = jax.tree.map(lambda x: x.reshape(num_devices, -1, *x.shape[1:]), data)
     key, fixed_key = jax.random.split(key, 2)
-    # FIXME
-    #data["fixed_key"] = jnp.repeat(fixed_key[None], NUM_DEVICES, axis=0)
-    key = jax.random.split(key, NUM_DEVICES)
+    key = jax.random.split(key, num_devices)
     return jax.pmap(
       func, axis_name="batch_ax",
       in_axes=(None, 0, 0),
@@ -98,7 +95,9 @@ class Log:
       if item.ndim == 1:
         item = item.mean()
         self.writer.add_scalar(name, float(item), step)
-      if item.ndim in (2, 3):
+      if item.ndim == 2:
+        self.writer.add_image(name, np.asarray(item), step, dataformats="HW")
+      if item.ndim == 3:
         self.writer.add_image(name, np.asarray(item), step)
       if item.ndim == 4:
         self.writer.add_images(name, np.asarray(item), step)
@@ -179,6 +178,7 @@ def pmean_scalars(x):
       jnp.issubdtype(x.dtype, jnp.floating) and \
       x.ndim == 0:
     return jax.lax.pmean(x.astype(jnp.float32), axis_name="batch_ax")
+  return x
 
 def make_stepgrad_multigpu(stepgrad):
   def inner(*args):
@@ -452,8 +452,8 @@ class TrainingLoop:
           item["step_id"] = jnp.array([self.step_id]) # FIXME: this was a scalar
           # NOTE: to ensure that step_id can be mapped and pmapped over in
           # accumulation & multigpu modes, we replicate it accumulate * NUM_DEVICES times.
-          if self.accumulate > 1 or self.multigpu:
-            item["step_id"] = jnp.ones((self.accumulate * NUM_DEVICES,), dtype=jnp.int32) * self.step_id
+          if (self.accumulate is not None and self.accumulate > 1) or self.multigpu:
+            item["step_id"] = jnp.ones(((self.accumulate or 1) * jax.device_count(),), dtype=jnp.int32) * self.step_id
         key, subkey = jax.random.split(key, 2)
         step = self.steps[name]
         if isinstance(step, StagedStep):
