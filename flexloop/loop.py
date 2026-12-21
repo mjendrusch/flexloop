@@ -89,17 +89,19 @@ class Log:
     return self
 
   def log(self, name, item, step):
-    if isinstance(item, float) or item.ndim == 0:
+    if isinstance(item, (float, int, np.number, np.bool_)):
       self.writer.add_scalar(name, float(item), step)
-    if isinstance(item, (np.ndarray, jnp.ndarray)):
-      if item.ndim == 1:
+    elif isinstance(item, (np.ndarray, jnp.ndarray)):
+      if item.ndim == 0:
+        self.writer.add_scalar(name, float(item), step)
+      elif item.ndim == 1:
         item = item.mean()
         self.writer.add_scalar(name, float(item), step)
-      if item.ndim == 2:
+      elif item.ndim == 2:
         self.writer.add_image(name, np.asarray(item), step, dataformats="HW")
-      if item.ndim == 3:
+      elif item.ndim == 3:
         self.writer.add_image(name, np.asarray(item), step)
-      if item.ndim == 4:
+      elif item.ndim == 4:
         self.writer.add_images(name, np.asarray(item), step)
 
   def loggables(self, name, aux, step, path=None):
@@ -109,55 +111,13 @@ class Log:
       logname = ".".join(path + [key])
       if isinstance(value, dict):
         if len(value) == 2 and "marked" in value:
-          del value["marked"]
-          kind, val = value.popitem()
+          kind, val = next((k, v) for k, v in value.items() if k != "marked")
           if kind in self.callbacks:
             self.callbacks[kind](self.writer, logname, val, step)
         else:
           self.loggables(key, value, step, path=path)
       else:
         self.log(logname, value, step)
-
-# class FallbackLog:
-#   def __init__(self, path):
-#     self.path = path
-#     self.callbacks = {}
-
-#   def add(self, **kwargs):
-#     for key, val in kwargs.items():
-#       self.callbacks[key] = val
-#     return self
-
-#   def add_scalar(name, item, step):
-
-
-#   def log(self, name, item, step):
-#     if isinstance(item, float) or item.ndim == 0:
-#       self.writer.add_scalar(name, float(item), step)
-#     if isinstance(item, (np.ndarray, jnp.ndarray, jnp.DeviceArray)):
-#       if item.ndim == 1:
-#         item = item.mean()
-#         self.writer.add_scalar(name, float(item), step)
-#       if item.ndim in (2, 3):
-#         self.writer.add_image(name, item, step)
-#       if item.ndim == 4:
-#         self.writer.add_images(name, item, step)
-
-#   def loggables(self, name, aux, step, path=None):
-#     path = path or []
-#     path = path + [name]
-#     for key, value in aux.items():
-#       logname = ".".join(path + [key])
-#       if isinstance(value, dict):
-#         if len(value) == 2 and "marked" in value:
-#           del value["marked"]
-#           kind, val = value.popitem()
-#           if kind in self.callbacks:
-#             self.callbacks[kind](self.writer, logname, val, step)
-#         else:
-#           self.loggables(key, value, step, path=path)
-#       else:
-#         self.log(logname, value, step)
 
 def loggable(name, item):
   return {"marked": 1, name: item}
@@ -183,7 +143,6 @@ def pmean_scalars(x):
 def make_stepgrad_multigpu(stepgrad):
   def inner(*args):
     (loss, aux), grad = stepgrad(*args)
-    # average all loss-like scalars over the whole superbatch
     aux = jax.tree.map(pmean_scalars, aux)
     loss = jax.lax.pmean(loss.mean().astype(jnp.float32), axis_name="batch_ax")
     grad = jax.tree.map(lambda x: jax.lax.pmean(x.astype(jnp.float32), axis_name="batch_ax"), grad)
@@ -437,8 +396,6 @@ class TrainingLoop:
         step = jax.jit(step)
       self.valid_steps[name] = step
 
-  # TODO: for some reason the first step runs & compiles twice
-  # fix it
   def train(self, params, opt_state, key, data, valid=None, aux_state=None,
             multi_opt=False, batch_step=False):
     self.bake_steps()
@@ -449,11 +406,10 @@ class TrainingLoop:
       t1 = time.time()
       for name, item in batch.items():
         if batch_step:
-          item["step_id"] = jnp.array([self.step_id]) # FIXME: this was a scalar
-          # NOTE: to ensure that step_id can be mapped and pmapped over in
-          # accumulation & multigpu modes, we replicate it accumulate * NUM_DEVICES times.
+          item["step_id"] = jnp.array([self.step_id])
           if (self.accumulate is not None and self.accumulate > 1) or self.multigpu:
-            item["step_id"] = jnp.ones(((self.accumulate or 1) * jax.device_count(),), dtype=jnp.int32) * self.step_id
+            n_copies = (self.accumulate or 1) * (jax.device_count() if self.multigpu else 1)
+            item["step_id"] = jnp.ones((n_copies,), dtype=jnp.int32) * self.step_id
         key, subkey = jax.random.split(key, 2)
         step = self.steps[name]
         if isinstance(step, StagedStep):
@@ -467,14 +423,11 @@ class TrainingLoop:
         else:
           if multi_opt:
             loss, aux, params, opt_state[name] = step(params, opt_state[name], subkey, item)
-            # loss, aux, params, opt_state[name] = update
           else:
             loss, aux, params, opt_state = step(params, opt_state, subkey, item)
-            # loss, aux, params, opt_state = update
           if self.node_id == 0:
             self.log.log(name, loss, self.step_id)
             self.log.loggables(name, aux, self.step_id)
-        # del update
       t2 = time.time()
       print(f"Step {idx}. Load time {t1 - t0}. Run time {t2 - t1}. Total {t2 - t0}.")
       if self.node_id == 0:
@@ -482,7 +435,8 @@ class TrainingLoop:
           batch = valid.next()
           for name, item in batch.items():
             if batch_step:
-              item["step_id"] = jnp.array([self.step_id])
+              n_valid = jax.device_count() if self.valid_multigpu else 1
+              item["step_id"] = jnp.ones((n_valid,), dtype=jnp.int32) * self.step_id
             key, subkey = jax.random.split(key, 2)
             if self.with_state:
               (loss, aux), _ = self.valid_steps[name](params[0], params[1], subkey, item)

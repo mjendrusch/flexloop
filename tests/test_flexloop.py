@@ -12,6 +12,7 @@ from torch.utils.data import Dataset
 from torch.utils.tensorboard import SummaryWriter
 
 import flexloop.loop as floop
+import flexloop.random_search as rsearch
 import flexloop.simple_loop as sloop
 from flexloop.data import BatchStream, DataDistribution
 
@@ -134,7 +135,7 @@ def test_stepgrad_accumulate_matches_exact_mean(multigpu, accumulate):
         return loss, {"l": loss}
 
     params = jnp.array(0.5, dtype=jnp.float32)
-    data = {"x": jnp.arange(1.0, 9.0, dtype=jnp.float32)}
+    data = {"x": jnp.array([1.0, 2.0, 3.0, 4.0, 100.0, 200.0, 300.0, 400.0], dtype=jnp.float32)}
     key = jax.random.PRNGKey(0)
 
     (_, _), expected_grad = jax.value_and_grad(step, 0, has_aux=True)(params, key, data)
@@ -144,7 +145,82 @@ def test_stepgrad_accumulate_matches_exact_mean(multigpu, accumulate):
     _, _, new_params, _ = upd(params, opt.init(params), key, data)
     observed_grad = params - new_params
 
-    np.testing.assert_allclose(float(observed_grad), float(expected_grad), rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(float(observed_grad), float(expected_grad), rtol=1e-5, atol=1e-5)
+
+
+def test_stepgrad_accumulate_bfloat16_precision_and_direct_pmap():
+    def step(params, key, data):
+        loss = jnp.mean(data["x"] * params)
+        return loss, {"l": loss}
+
+    params = jnp.array(1.0, dtype=jnp.bfloat16)
+    x = jnp.array([1000.0] + [1.0] * 31, dtype=jnp.bfloat16)
+    opt = optax.sgd(1.0)
+    upd = sloop.update_step(step, opt, accumulate=32, multigpu=False)
+    _, _, new_params, _ = upd(params, opt.init(params), jax.random.PRNGKey(0), {"x": x})
+    observed_grad = float(params.astype(jnp.float32) - new_params.astype(jnp.float32))
+    np.testing.assert_allclose(observed_grad, 32.25, atol=0.1)
+
+    n = jax.device_count()
+    x_asym = jnp.arange(1, n * 4 + 1, dtype=jnp.float32) ** 2
+    p0 = jnp.array(1.0, dtype=jnp.float32)
+    (_, _), expected = jax.value_and_grad(step, 0, has_aux=True)(p0, jax.random.PRNGKey(0), {"x": x_asym})
+    pmap_sg = jax.pmap(
+        sloop.stepgrad_pmap(sloop.make_stepgrad(step)),
+        axis_name="batch_ax",
+        in_axes=(None, None, 0),
+    )
+    _, g_pmap = pmap_sg(p0, jax.random.PRNGKey(0), {"x": x_asym.reshape(n, -1)})
+    np.testing.assert_allclose(np.asarray(g_pmap), np.full((n,), float(expected)), rtol=1e-5)
+
+
+def test_multigpu_custom_vjp_typed_keys_committed_data_and_valid_1d_loss():
+    @jax.custom_vjp
+    def custom_loss(p, x):
+        return jnp.mean((x * p) ** 2)
+
+    def _fwd(p, x):
+        return custom_loss(p, x), (p, x)
+
+    def _bwd(res, g):
+        p, x = res
+        return g * jnp.mean(2.0 * p * (x ** 2)), g * (2.0 * x * (p ** 2)) / x.size
+
+    custom_loss.defvjp(_fwd, _bwd)
+
+    def step_with_key_state(params, state, key, data):
+        loss = custom_loss(params["w"], data["x"])
+        next_key = jax.random.split(state["k"])[0]
+        aux_key = jax.random.split(key)[0]
+        return (loss, {"aux_key": aux_key}), {"k": next_key}
+
+    p0 = {"w": jnp.array(0.5, dtype=jnp.float32), "unused": jnp.array(1.0, dtype=jnp.float32)}
+    s0 = {"k": jax.random.key(7)}
+    x_raw = jnp.array([1.0, 2.0, 3.0, 4.0, 100.0, 200.0, 300.0, 400.0], dtype=jnp.float32)
+    expected_grad = float(jax.grad(custom_loss)(p0["w"], x_raw))
+
+    opt = optax.sgd(1.0)
+    for acc in (1, 2):
+        upd = sloop.update_step(
+            step_with_key_state, opt, accumulate=acc, multigpu=True, with_state=True, state_sync=None
+        )
+        for dev in jax.devices():
+            committed_batch = {"x": jax.device_put(x_raw, dev)}
+            _, aux, (p1, s1), _ = upd((p0, s0), opt.init(p0), jax.random.key(0), committed_batch)
+            np.testing.assert_allclose(float(p0["w"] - p1["w"]), expected_grad, rtol=1e-4)
+            assert float(p1["unused"]) == 1.0
+            assert jax.dtypes.issubdtype(aux["aux_key"].dtype, jax.dtypes.prng_key)
+            assert jax.dtypes.issubdtype(s1["k"].dtype, jax.dtypes.prng_key)
+
+    def step_1d_loss(params, key, data):
+        per_item = (data["x"] * params) ** 2
+        return per_item, {"aux_key": jax.random.split(key)[0]}
+
+    vstep = sloop.valid_step(step_1d_loss, multigpu=True)
+    for dev in jax.devices():
+        out = vstep(jnp.array(0.5, dtype=jnp.float32), jax.random.key(1), {"x": jax.device_put(x_raw, dev)})
+        assert out["total"].ndim == 0
+        np.testing.assert_allclose(float(out["total"]), float(jnp.mean((x_raw * 0.5) ** 2)), rtol=1e-5)
 
 
 def test_with_state_accumulate_and_multigpu_sync():
@@ -207,6 +283,24 @@ def test_rebatch_call_without_config_and_with_config():
         assert "ce" in out["losses"]
 
 
+    class StateConfigMLP(PlainMLP):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(state=True, rebatch=False)
+
+        def __call__(self, data):
+            c = hk.get_state("c", shape=(), dtype=jnp.int32, init=jnp.zeros)
+            loss, out = super().__call__(data)
+            out["_state_update"] = {"c": c + 1}
+            return loss, out
+
+    init_s, apply_s = hk.transform_with_state(lambda d: sloop.rebatch_call(StateConfigMLP(), rebatch=2)(d))
+    ps, ss = init_s(key, batch)
+    (_, _), ss2 = apply_s(ps, ss, key, batch)
+    assert ss2["~"]["c"].dtype == jnp.int32
+    assert int(ss2["~"]["c"]) == 1
+
+
 def test_training_save_resume_and_logging(tmp_path):
     init_fn, apply_fn = _make_mlp(with_state=False)
     ds = SyntheticDictDataset(n=32, dim=8)
@@ -219,7 +313,10 @@ def test_training_save_resume_and_logging(tmp_path):
     opt_state = opt.init(params)
     upd = sloop.update_step(apply_fn, opt, multigpu=False)
 
+    executed_steps = []
+
     def train_inner(loop_state):
+        executed_steps.append(loop_state.step_id)
         item = next(data_iter)
         k, subk = jax.random.split(loop_state.key)
         _, aux, p, o = upd(loop_state.params, loop_state.opt_state, subk, item)
@@ -232,12 +329,28 @@ def test_training_save_resume_and_logging(tmp_path):
     )
     loaded = sloop.load_loop_state(str(run_nolog))
     assert loaded is not None
-    assert loaded.step_id == 1
+    assert loaded.step_id == 2
+    sloop.training(str(run_nolog), train_inner, max_steps=4, save_interval=0.0, logger=None)(None, loaded)
+    assert executed_steps == [0, 1, 2, 3]
 
     run_log = tmp_path / "log"
     run_log.mkdir()
     seen_custom = []
     logger = sloop.log(custom=lambda w, name, val, step: seen_custom.append((name, val, step)))
+
+    class SpyWriter:
+        def __init__(self):
+            self.scalars = []
+
+        def add_scalar(self, name, value, step):
+            self.scalars.append((name, value, step))
+
+    spy = SpyWriter()
+    logger(spy, "f32", np.float32(1.5), 0)
+    logger(spy, "i32", np.int32(4), 0)
+    logger(spy, "b", np.bool_(True), 0)
+    assert [s[0] for s in spy.scalars] == ["f32", "i32", "b"]
+
     writer = SummaryWriter(str(run_log))
     try:
         marked = {"marked": None, "custom": 123}
@@ -253,14 +366,18 @@ def test_training_save_resume_and_logging(tmp_path):
         writer.close()
 
 
-def test_batch_stream_zero_workers_and_multiprocessing_context_arg():
+def test_batch_stream_zero_workers_empty_dataset_and_multiprocessing_context_arg():
     ds = SyntheticBatchedDataset(n_batches=4, batch_size=4, dim=8)
     stream = BatchStream(ds, num_workers=0, accumulate=2, multiprocessing_context="spawn")
     batch = next(iter(stream))
     assert batch["x"].shape == (8, 8)
 
+    empty_ds = SyntheticBatchedDataset(n_batches=0, batch_size=4, dim=8)
+    empty_stream = BatchStream(empty_ds, num_workers=0, accumulate=1)
+    assert list(empty_stream) == []
 
-def test_legacy_loop_fixes(tmp_path):
+
+def test_legacy_loop_and_random_search_fixes(tmp_path):
     arr32 = jnp.ones((2,), dtype=jnp.float32)
     assert floop.cast_float(arr32, jnp.float32) is arr32
 
@@ -268,7 +385,18 @@ def test_legacy_loop_fixes(tmp_path):
     log_dir.mkdir()
     lg = floop.Log(str(log_dir))
     lg.log("scalar", jnp.array(1.5), 0)
+    lg.log("py_int", 3, 0)
+    lg.log("py_bool", True, 0)
+    lg.log("np_f32", np.float32(2.5), 0)
+    lg.log("none_val", None, 0)
+    lg.log("str_val", "ignored", 0)
     lg.log("img", jnp.zeros((3, 4, 4), dtype=jnp.float32), 0)
+    marked = {"marked": 1, "custom": 42}
+    seen = []
+    lg.add(custom=lambda w, name, val, step: seen.append((name, val, step)))
+    lg.loggables("train", {"m": marked}, 0)
+    assert marked == {"marked": 1, "custom": 42}
+    assert seen == [("train.m", 42, 0)]
     lg.writer.close()
 
     n = jax.device_count()
@@ -292,9 +420,22 @@ def test_legacy_loop_fixes(tmp_path):
         checkpoint=floop.Checkpoint(str(loop_dir)),
         optimizer=opt,
         max_steps=2,
-        valid_interval=10,
+        valid_interval=1,
         checkpoint_interval=10,
+        valid_multigpu=True,
     )
     tloop.steps["d"] = apply_fn
-    tloop.train(params, opt.init(params), key, dist, batch_step=True)
+    tloop.valid_steps["d"] = apply_fn
+    tloop.train(params, opt.init(params), key, dist, valid=dist, batch_step=True)
     tloop.log.writer.close()
+
+    transformed = rsearch.transform_sigma(
+        lambda d: (jnp.mean(hk.Linear(2)(d["x"]) ** 2), {"ok": jnp.array(1.0)}),
+        sigma=1e-2,
+    )
+    rs_params = transformed.init(key, sample)
+    assert "mu" in rs_params and "sigma" in rs_params
+    grad_fn = rsearch.pgpe_grad(lambda p, k, d: transformed.apply({"mu": p}, k, d), has_aux=True, samples=4)
+    (baseline, _), rs_grad = grad_fn(rs_params, key, sample)
+    assert np.isfinite(float(baseline))
+    assert set(rs_grad.keys()) == {"mu", "sigma"}

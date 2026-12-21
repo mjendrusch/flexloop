@@ -105,8 +105,17 @@ class BatchStream:
                 yield next(self.iter)
             except TimeoutError:
                 self.dataloader, self.iter = self.setup_dataloader()
+            except RuntimeError as e:
+                if "timed out" in str(e).lower():
+                    self.dataloader, self.iter = self.setup_dataloader()
+                else:
+                    raise
             except StopIteration:
                 self.iter = iter(self.dataloader)
+                try:
+                    yield next(self.iter)
+                except StopIteration:
+                    return
 
     def setup_dataloader(self):
         use_workers = self.num_workers > 0
@@ -115,7 +124,7 @@ class BatchStream:
             prefetch_factor=self.prefetch_factor if use_workers else None,
             persistent_workers=use_workers,
             drop_last=False, num_workers=self.num_workers,
-            timeout=self.timeout if use_workers else 0,
+            timeout=(self.timeout or 0) if use_workers else 0,
             multiprocessing_context=self.multiprocessing_context if use_workers else None,
             collate_fn=np_collate, worker_init_fn=_worker_init_function)
         return dl, iter(dl)

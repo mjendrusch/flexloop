@@ -28,6 +28,13 @@ def _get_shard_map():
 def _broadcast_device0_leaf(x, axis_name="batch_ax"):
     if not isinstance(x, jax.Array):
         return x
+    if jax.dtypes.issubdtype(x.dtype, jax.dtypes.prng_key):
+        raw = jax.random.key_data(x)
+        bcast = jax.lax.psum(
+            jnp.where(jax.lax.axis_index(axis_name) == 0, raw, jnp.zeros_like(raw)),
+            axis_name=axis_name,
+        )
+        return jax.random.wrap_key_data(bcast, impl=jax.random.key_impl(x))
     if x.dtype == jnp.bool_:
         return jax.lax.psum(
             jnp.where(jax.lax.axis_index(axis_name) == 0, x.astype(jnp.int32), 0),
@@ -73,7 +80,6 @@ def rebatch_call(module, rebatch=1, split_rng=True):
             rebatched = rebatch_data(data, rebatch)
             loss, out = batched_module(rebatched)
             loss, out = debatch_output(loss, out)
-            # FIXME: this is a band-aid fix for state issues
             if hasattr(module, "config") and getattr(module.config, "state", False) and ("_state_update" in out):
                 for key, value in out["_state_update"].items():
                     hk.set_state(key, value)
@@ -103,10 +109,11 @@ def rebatch_data_bysize(data, data_size):
 
 def debatch_output(loss, out):
     def debatch_inner(x):
-        if x.ndim <= 1:
+        if x.ndim <= 1 and jnp.issubdtype(x.dtype, jnp.floating):
             return x.mean()
-        if x.ndim > 1:
+        if x.ndim >= 1:
             return x[0]
+        return x
     loss = loss.mean()
     out = jax.tree.map(debatch_inner, out)
     if "losses" in out:
@@ -120,7 +127,7 @@ def checkpoint(path, name, item, step_id):
 def save_loop_state(path, loop_state, last_time, save_interval=600):
     if last_time is None:
         last_time = time.time()
-    if (time.time() - last_time) > save_interval:
+    if (time.time() - last_time) >= save_interval:
         last_time = time.time()
         with open(f"{path}/save.jax", "wb") as f:
             pickle.dump(dict(
@@ -147,19 +154,23 @@ def state_sync(state, axis_name="batch_ax"):
 def update_step(step, optimizer, accumulate=1, multigpu=True, with_state=False, nanhunt=False, state_sync=state_sync):
     if nanhunt:
         multigpu = False
+    sync_fn = state_sync if state_sync is not None else globals()["state_sync"]
     stepgrad = make_stepgrad(step, with_state=with_state)
     if accumulate > 1:
-        stepgrad = stepgrad_accumulate(stepgrad, batch=accumulate, with_state=with_state, multigpu=multigpu)
+        stepgrad = stepgrad_accumulate(stepgrad, batch=accumulate, with_state=with_state)
     if multigpu:
         stepgrad = stepgrad_pmap(stepgrad)
     def inner(params, opt_state, key, item):
         if with_state:
             params, state = params
-            (loss, (aux, state)), grad = stepgrad(params, state, key, item)
-            if multigpu and state_sync is not None:
-                state = state_sync(state)
+            step_params = _to_varying(params, axis_name="batch_ax") if multigpu else params
+            step_state = _to_varying(state, axis_name="batch_ax") if multigpu else state
+            (loss, (aux, state)), grad = stepgrad(step_params, step_state, key, item)
+            if multigpu:
+                state = sync_fn(state)
         else:
-            (loss, aux), grad = stepgrad(params, key, item)
+            step_params = _to_varying(params, axis_name="batch_ax") if multigpu else params
+            (loss, aux), grad = stepgrad(step_params, key, item)
         updates, opt_state = optimizer.update(grad, opt_state, params=params)
         params = optax.apply_updates(params, updates)
         aux["total"] = loss.mean()
@@ -180,7 +191,7 @@ def valid_step(step, multigpu=True, nanhunt=False, with_state=False):
             (loss, out), _ = step(*params, key, item)
         else:
             loss, out = step(params, key, item)
-        out["total"] = loss
+        out["total"] = loss.mean()
         if multigpu:
             out = _sync_aux_tree(out, axis_name="batch_ax")
         return out
@@ -201,26 +212,28 @@ def _repack_state(step):
         return loss, (out, state)
     return inner
 
-def stepgrad_accumulate(stepgrad, batch=8, with_state=False, multigpu=False):
+def stepgrad_accumulate(stepgrad, batch=8, with_state=False):
     def _reduce(x):
         if x.ndim == 1 and jnp.issubdtype(x.dtype, jnp.floating):
             return x.mean()
         return x[0]
+    def _init_accum(x):
+        dtype = jnp.float32 if jnp.issubdtype(x.dtype, jnp.floating) else x.dtype
+        return jnp.zeros_like(x, dtype=dtype)
     def inner(*args):
         if with_state:
             params, state, key, data = args
-            if multigpu:
-                state = _to_varying(state, axis_name="batch_ax")
             def body(carry, xs):
                 grad_accum, cur_state = carry
                 item, item_key = xs
                 (loss, (aux, next_state)), grad = stepgrad(params, cur_state, item_key, item)
-                grad_accum = jax.tree.map(lambda x, y: x + y / batch, grad_accum, grad)
+                grad_accum = jax.tree.map(lambda x, y: x + y.astype(x.dtype), grad_accum, grad)
                 return (grad_accum, next_state), (loss, aux)
-            init_grad = jax.tree.map(lambda x: jnp.zeros_like(x), params)
+            init_grad = jax.tree.map(_init_accum, params)
             data = rebatch_data(data, batch)
             (grad, state), (loss, aux) = jax.lax.scan(
                 body, (init_grad, state), (data, jax.random.split(key, batch)), unroll=True)
+            grad = jax.tree.map(lambda g, p: (g / batch).astype(p.dtype), grad, params)
             loss = loss.mean()
             out_aux = jax.tree.map(_reduce, aux)
             out_aux["total"] = loss
@@ -229,11 +242,12 @@ def stepgrad_accumulate(stepgrad, batch=8, with_state=False, multigpu=False):
         def body(carry, xs):
             item, item_key = xs
             (loss, aux), grad = stepgrad(params, item_key, item)
-            carry = jax.tree.map(lambda x, y: x + y / batch, carry, grad)
+            carry = jax.tree.map(lambda x, y: x + y.astype(x.dtype), carry, grad)
             return carry, (loss, aux)
-        init = jax.tree.map(lambda x: jnp.zeros_like(x), params)
+        init = jax.tree.map(_init_accum, params)
         data = rebatch_data(data, batch)
         grad, (loss, aux) = jax.lax.scan(body, init, (data, jax.random.split(key, batch)), unroll=True)
+        grad = jax.tree.map(lambda g, p: (g / batch).astype(p.dtype), grad, params)
         loss = loss.mean()
         out_aux = jax.tree.map(_reduce, aux)
         out_aux["total"] = loss
@@ -303,8 +317,7 @@ def stepgrad_pmap(stepgrad):
             with_state = True
         loss = jax.lax.pmean(loss.mean().astype(jnp.float32), axis_name="batch_ax")
         aux = _sync_aux_tree(aux, axis_name="batch_ax")
-        axis_size = jax.lax.axis_size("batch_ax")
-        grad = jax.tree.map(lambda g: g / axis_size, grad)
+        grad = jax.lax.pmean(grad, axis_name="batch_ax")
         if with_state:
             aux = (aux, state)
         return (loss, aux), grad
@@ -313,42 +326,44 @@ def stepgrad_pmap(stepgrad):
 def _make_batch_mesh():
     num_devices = jax.device_count()
     mesh = Mesh(mesh_utils.create_device_mesh((num_devices,)), ("batch_ax",))
-    return num_devices, mesh, NamedSharding(mesh, PSpec())
+    return num_devices, mesh, NamedSharding(mesh, PSpec()), NamedSharding(mesh, PSpec("batch_ax"))
 
 def _sharded_update_jit(func):
-    num_devices, mesh, replicated = _make_batch_mesh()
+    num_devices, mesh, replicated, sharded = _make_batch_mesh()
     shard_map = _get_shard_map()
     def sharded_body(params, opt_state, key, data):
         return func(params, opt_state, key[0], data)
-    sharded = shard_map(
+    sharded_fn = shard_map(
         sharded_body,
         mesh=mesh,
         in_specs=(PSpec(), PSpec(), PSpec("batch_ax"), PSpec("batch_ax")),
         out_specs=PSpec(),
     )
-    jitted = jax.jit(sharded)
+    jitted = jax.jit(sharded_fn)
     def inner(params, opt_state, key, data):
         params = jax.device_put(params, replicated)
         opt_state = jax.device_put(opt_state, replicated)
-        keys = jax.random.split(key, num_devices)
+        keys = jax.device_put(jax.random.split(key, num_devices), sharded)
+        data = jax.device_put(data, sharded)
         return jitted(params, opt_state, keys, data)
     return inner
 
 def _sharded_valid_jit(func):
-    num_devices, mesh, replicated = _make_batch_mesh()
+    num_devices, mesh, replicated, sharded = _make_batch_mesh()
     shard_map = _get_shard_map()
     def sharded_body(params, key, data):
         return func(params, key[0], data)
-    sharded = shard_map(
+    sharded_fn = shard_map(
         sharded_body,
         mesh=mesh,
         in_specs=(PSpec(), PSpec("batch_ax"), PSpec("batch_ax")),
         out_specs=PSpec(),
     )
-    jitted = jax.jit(sharded)
+    jitted = jax.jit(sharded_fn)
     def inner(params, key, data):
         params = jax.device_put(params, replicated)
-        keys = jax.random.split(key, num_devices)
+        keys = jax.device_put(jax.random.split(key, num_devices), sharded)
+        data = jax.device_put(data, sharded)
         return jitted(params, keys, data)
     return inner
 
@@ -357,7 +372,7 @@ def log(**loggers):
         if path is None:
             path = []
         full_name = ".".join(path + [name])
-        if isinstance(item, (float, int)):
+        if isinstance(item, (float, int, np.number, np.bool_)):
             writer.add_scalar(full_name, float(item), step)
         elif isinstance(item, (np.ndarray, jnp.ndarray)):
             if item.ndim == 0:
@@ -400,7 +415,8 @@ def training(path, train_inner, valid_inner=None,
             if idx % checkpoint_interval == 0:
                 for name, item in checkpointables.items():
                     checkpoint(path, name, item, idx)
-            last_time = save_loop_state(path, loop_state, last_time, save_interval=save_interval)
+            last_time = save_loop_state(
+                path, loop_state._replace(step_id=idx + 1), last_time, save_interval=save_interval)
             if valid_inner is not None and idx % valid_interval == 0:
                 loggables = valid_inner(loop_state)
                 if logger is not None:
