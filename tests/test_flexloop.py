@@ -74,13 +74,14 @@ def test_imports_are_clean_and_do_not_eagerly_init_jax():
         "import flexloop.random_search\n"
         "os.environ['XLA_FLAGS'] = '--xla_force_host_platform_device_count=3'\n"
         "import jax\n"
+        "jax.config.update('jax_platforms', 'cpu')\n"
         "assert jax.device_count() == 3, f'got {jax.device_count()}'\n"
     )
     proc = subprocess.run(
         [sys.executable, "-W", "error::DeprecationWarning", "-c", code],
         capture_output=True,
         text=True,
-        env={k: v for k, v in __import__("os").environ.items() if k != "XLA_FLAGS"},
+        env={k: v for k, v in __import__("os").environ.items() if k not in ("XLA_FLAGS", "JAX_PLATFORMS")},
     )
     assert proc.returncode == 0, proc.stderr
 
